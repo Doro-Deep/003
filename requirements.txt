@@ -1,0 +1,3 @@
+# 简易在线聊天室依赖包
+# WebSocket 库，用于实现实时通信
+websockets>=10.0

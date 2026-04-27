@@ -82,6 +82,18 @@
             cursor: not-allowed;
         }
 
+        /* 错误提示样式 */
+        .error-message {
+            color: #ff4d4f;
+            font-size: 14px;
+            margin-top: 10px;
+            display: none;
+        }
+
+        .error-message.show {
+            display: block;
+        }
+
         /* 聊天室页面样式 */
         #chat-container {
             display: none;
@@ -90,7 +102,6 @@
             height: 600px;
             border-radius: 10px;
             box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
-            display: none;
             flex-direction: row;
             overflow: hidden;
         }
@@ -181,6 +192,19 @@
             font-size: 14px;
         }
 
+        .message.error-message {
+            align-items: center;
+        }
+
+        .message.error-message .message-content {
+            background-color: #fff2f0;
+            color: #ff4d4f;
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 14px;
+            border: 1px solid #ffccc7;
+        }
+
         .message.my-message {
             align-items: flex-end;
         }
@@ -253,6 +277,27 @@
             padding: 0 25px;
             min-width: 80px;
         }
+
+        /* 字符计数样式 */
+        .char-count {
+            position: absolute;
+            right: 10px;
+            bottom: 5px;
+            font-size: 12px;
+            color: #999;
+        }
+
+        .char-count.warning {
+            color: #faad14;
+        }
+
+        .char-count.error {
+            color: #ff4d4f;
+        }
+
+        #input-panel {
+            position: relative;
+        }
     </style>
 </head>
 <body>
@@ -263,6 +308,7 @@
             <label for="nickname-input">请输入您的昵称：</label>
             <input type="text" id="nickname-input" placeholder="请输入昵称（2-20个字符）" maxlength="20">
         </div>
+        <div id="login-error" class="error-message"></div>
         <button id="login-btn" class="btn" onclick="enterChat()">进入聊天室</button>
     </div>
 
@@ -280,24 +326,151 @@
             <div id="message-list"></div>
             <div id="input-panel">
                 <textarea id="message-input" placeholder="输入消息（按 Enter 发送，Shift+Enter 换行" maxlength="500"></textarea>
+                <span id="char-count" class="char-count">0/500</span>
                 <button id="send-btn" class="btn" onclick="sendMessage()">发送</button>
             </div>
         </div>
     </div>
 
     <script>
-        // 全局变量
+        // ==================== 配置参数（与服务器保持一致）====================
+        const CONFIG = {
+            MAX_NICKNAME_LENGTH: 20,
+            MIN_NICKNAME_LENGTH: 2,
+            MAX_CONTENT_LENGTH: 500,
+            MAX_MESSAGE_SIZE: 1024 * 10, // 10KB
+            SERVER_URL: 'ws://localhost:8765'
+        };
+
+        // ==================== 全局变量 ====================
         let ws = null; // WebSocket 连接对象
         let myNickname = ''; // 当前用户昵称
+        let isConnected = false; // 是否连接成功
 
-        // DOM 元素
+        // ==================== DOM 元素 ====================
         const loginContainer = document.getElementById('login-container');
         const chatContainer = document.getElementById('chat-container');
         const nicknameInput = document.getElementById('nickname-input');
         const messageInput = document.getElementById('message-input');
         const messageList = document.getElementById('message-list');
         const userList = document.getElementById('user-list');
+        const loginError = document.getElementById('login-error');
+        const charCount = document.getElementById('char-count');
 
+        // ==================== 工具函数 ====================
+        /**
+         * 验证昵称是否合法
+         * @param {string} nickname - 用户昵称
+         * @returns {Object} { valid: 是否合法, message: 错误信息 }
+         */
+        function validateNickname(nickname) {
+            // 检查是否为空
+            if (!nickname || !nickname.trim()) {
+                return { valid: false, message: '昵称不能为空' };
+            }
+
+            // 去除首尾空格
+            nickname = nickname.trim();
+
+            // 检查长度
+            if (nickname.length < CONFIG.MIN_NICKNAME_LENGTH) {
+                return { valid: false, message: `昵称至少需要${CONFIG.MIN_NICKNAME_LENGTH}个字符` };
+            }
+
+            if (nickname.length > CONFIG.MAX_NICKNAME_LENGTH) {
+                return { valid: false, message: `昵称不能超过${CONFIG.MAX_NICKNAME_LENGTH}个字符` };
+            }
+
+            // 检查是否包含特殊字符（允许中文、英文、数字、下划线、空格）
+            const nicknamePattern = /^[\u4e00-\u9fa5a-zA-Z0-9_\s]+$/;
+            if (!nicknamePattern.test(nickname)) {
+                return { valid: false, message: '昵称包含非法字符，只能包含中文、英文、数字、下划线和空格' };
+            }
+
+            return { valid: true, message: '' };
+        }
+
+        /**
+         * 验证消息内容是否合法
+         * @param {string} content - 消息内容
+         * @returns {Object} { valid: 是否合法, message: 错误信息, filteredContent: 过滤后的内容 }
+         */
+        function validateContent(content) {
+            // 检查是否为空
+            if (content === null || content === undefined) {
+                return { valid: false, message: '消息内容为空', filteredContent: '' };
+            }
+
+            // 转换为字符串并去除首尾空格
+            content = String(content).trim();
+
+            // 检查长度
+            if (content.length === 0) {
+                return { valid: false, message: '消息不能为空', filteredContent: '' };
+            }
+
+            if (content.length > CONFIG.MAX_CONTENT_LENGTH) {
+                return { valid: false, message: `消息不能超过${CONFIG.MAX_CONTENT_LENGTH}个字符`, filteredContent: '' };
+            }
+
+            // 过滤危险内容（防止XSS等攻击）
+            // 替换 HTML 特殊字符
+            let filteredContent = content
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+
+            return { valid: true, message: '', filteredContent: filteredContent };
+        }
+
+        /**
+         * 显示错误消息
+         * @param {string} elementId - 错误消息元素ID
+         * @param {string} message - 错误消息内容
+         */
+        function showError(elementId, message) {
+            const errorElement = document.getElementById(elementId);
+            if (errorElement) {
+                errorElement.textContent = message;
+                errorElement.classList.add('show');
+            }
+        }
+
+        /**
+         * 隐藏错误消息
+         * @param {string} elementId - 错误消息元素ID
+         */
+        function hideError(elementId) {
+            const errorElement = document.getElementById(elementId);
+            if (errorElement) {
+                errorElement.textContent = '';
+                errorElement.classList.remove('show');
+            }
+        }
+
+        /**
+         * 更新字符计数显示
+         */
+        function updateCharCount() {
+            const content = messageInput.value;
+            const count = content.length;
+            const max = CONFIG.MAX_CONTENT_LENGTH;
+
+            charCount.textContent = `${count}/${max}`;
+
+            // 更新样式
+            charCount.classList.remove('warning', 'error');
+
+            if (count > max * 0.9) {
+                charCount.classList.add('error');
+            } else if (count > max * 0.7) {
+                charCount.classList.add('warning');
+            }
+        }
+
+        // ==================== 核心功能函数 ====================
         /**
          * 进入聊天室
          */
@@ -305,23 +478,23 @@
             // 获取用户输入的昵称
             const nickname = nicknameInput.value.trim();
 
-            // 验证昵称格式
-            if (nickname.length < 2) {
-                alert('昵称至少需要2个字符');
+            // 验证昵称
+            const validation = validateNickname(nickname);
+            if (!validation.valid) {
+                showError('login-error', validation.message);
                 return;
             }
 
-            if (nickname.length > 20) {
-                alert('昵称不能超过20个字符');
-                return;
-            }
+            // 隐藏之前的错误消息
+            hideError('login-error');
 
             // 保存当前用户昵称
-            myNickname = nickname;
+            myNickname = nickname.trim();
 
-            // 隐藏登录页面，显示聊天页面
-            loginContainer.style.display = 'none';
-            chatContainer.style.display = 'flex';
+            // 禁用登录按钮，防止重复点击
+            const loginBtn = document.getElementById('login-btn');
+            loginBtn.disabled = true;
+            loginBtn.textContent = '正在连接...';
 
             // 连接 WebSocket 服务器
             connectWebSocket();
@@ -331,45 +504,94 @@
          * 连接 WebSocket 服务器
          */
         function connectWebSocket() {
-            // WebSocket 服务器地址
-            const serverUrl = 'ws://localhost:8765';
-
             try {
                 // 创建 WebSocket 连接
-                ws = new WebSocket(serverUrl);
+                console.log(`正在连接到服务器: ${CONFIG.SERVER_URL}`);
+                ws = new WebSocket(CONFIG.SERVER_URL);
 
                 // 连接成功时的回调
                 ws.onopen = function() {
                     console.log('已连接到聊天室服务器');
+
                     // 发送昵称给服务器
                     const loginMessage = {
                         nickname: myNickname
                     };
-                    ws.send(JSON.stringify(loginMessage));
+
+                    // 转换为 JSON 字符串
+                    const jsonMessage = JSON.stringify(loginMessage);
+
+                    // 检查消息大小
+                    if (new Blob([jsonMessage]).size > CONFIG.MAX_MESSAGE_SIZE) {
+                        console.error('登录消息超过大小限制');
+                        showError('login-error', '登录消息超过大小限制');
+                        resetLoginButton();
+                        return;
+                    }
+
+                    // 发送登录消息
+                    ws.send(jsonMessage);
                 };
 
                 // 接收到消息时的回调
                 ws.onmessage = function(event) {
-                    // 解析服务器发送的消息
-                    const message = JSON.parse(event.data);
-                    // 处理消息
-                    handleMessage(message);
+                    try {
+                        // 安全解析服务器发送的消息
+                        let message;
+                        try {
+                            message = JSON.parse(event.data);
+                        } catch (parseError) {
+                            console.error('解析服务器消息失败:', parseError);
+                            addErrorMessage('收到服务器发送的无效消息');
+                            return;
+                        }
+
+                        // 处理消息
+                        handleMessage(message);
+                    } catch (error) {
+                        console.error('处理服务器消息时发生错误:', error);
+                        addErrorMessage('处理消息时发生错误');
+                    }
                 };
 
                 // 连接关闭时的回调
                 ws.onclose = function(event) {
-                    console.log('与服务器的连接已关闭');
-                    addSystemMessage('与服务器的连接已断开，请刷新页面重新连接');
+                    console.log(`与服务器的连接已关闭: code=${event.code}, reason=${event.reason}`);
+                    isConnected = false;
+
+                    // 如果还在登录页面，显示错误
+                    if (loginContainer.style.display !== 'none') {
+                        let errorMsg = '连接服务器失败，请检查服务器是否启动';
+                        if (event.code === 1006) {
+                            errorMsg = '无法连接到服务器，请确认服务器已启动';
+                        }
+                        showError('login-error', errorMsg);
+                        resetLoginButton();
+                    } else {
+                        // 在聊天页面，显示系统消息
+                        addSystemMessage('与服务器的连接已断开，请刷新页面重新连接');
+                    }
                 };
 
                 // 连接错误时的回调
                 ws.onerror = function(error) {
                     console.error('WebSocket 错误:', error);
-                    addSystemMessage('连接服务器失败，请检查服务器是否启动');
                 };
             } catch (error) {
                 console.error('创建 WebSocket 连接失败:', error);
-                addSystemMessage('连接服务器失败，请检查服务器是否启动');
+                showError('login-error', '创建连接失败: ' + error.message);
+                resetLoginButton();
+            }
+        }
+
+        /**
+         * 重置登录按钮状态
+         */
+        function resetLoginButton() {
+            const loginBtn = document.getElementById('login-btn');
+            if (loginBtn) {
+                loginBtn.disabled = false;
+                loginBtn.textContent = '进入聊天室';
             }
         }
 
@@ -378,21 +600,67 @@
          * @param {Object} message - 消息对象
          */
         function handleMessage(message) {
+            // 检查消息是否包含 type 字段
+            if (!message || !message.type) {
+                console.error('收到的消息缺少 type 字段:', message);
+                return;
+            }
+
             switch (message.type) {
                 // 系统消息（用户加入/离开）
                 case 'system':
-                    addSystemMessage(message.content);
+                    if (message.content) {
+                        addSystemMessage(message.content);
+                    }
                     break;
 
                 // 聊天消息
                 case 'chat':
-                    addChatMessage(message);
+                    // 验证必要字段
+                    if (message.nickname !== undefined && message.content !== undefined) {
+                        addChatMessage(message);
+                    } else {
+                        console.error('聊天消息缺少必要字段:', message);
+                    }
                     break;
 
                 // 用户列表更新
                 case 'user_list':
-                    updateUserList(message.users);
+                    if (Array.isArray(message.users)) {
+                        // 如果是第一次收到用户列表，说明登录成功
+                        if (!isConnected) {
+                            isConnected = true;
+                            // 隐藏登录页面，显示聊天页面
+                            loginContainer.style.display = 'none';
+                            chatContainer.style.display = 'flex';
+                        }
+                        updateUserList(message.users);
+                    } else {
+                        console.error('用户列表消息格式错误:', message);
+                    }
                     break;
+
+                // 错误消息
+                case 'error':
+                    if (message.content) {
+                        console.error('服务器返回错误:', message.content);
+                        // 如果还在登录页面，显示登录错误
+                        if (!isConnected) {
+                            showError('login-error', message.content);
+                            resetLoginButton();
+                            // 关闭连接
+                            if (ws) {
+                                ws.close();
+                            }
+                        } else {
+                            // 在聊天页面，显示错误消息
+                            addErrorMessage(message.content);
+                        }
+                    }
+                    break;
+
+                default:
+                    console.log('收到未知类型的消息:', message.type);
             }
         }
 
@@ -401,6 +669,8 @@
          * @param {string} content - 消息内容
          */
         function addSystemMessage(content) {
+            if (!content) return;
+
             // 创建消息元素
             const messageDiv = document.createElement('div');
             messageDiv.className = 'message system';
@@ -408,6 +678,30 @@
             const contentDiv = document.createElement('div');
             contentDiv.className = 'message-content';
             contentDiv.textContent = content;
+
+            messageDiv.appendChild(contentDiv);
+
+            // 添加到消息列表
+            messageList.appendChild(messageDiv);
+
+            // 滚动到底部
+            scrollToBottom();
+        }
+
+        /**
+         * 添加错误消息到聊天记录
+         * @param {string} content - 错误消息内容
+         */
+        function addErrorMessage(content) {
+            if (!content) return;
+
+            // 创建消息元素
+            const messageDiv = document.createElement('div');
+            messageDiv.className = 'message error-message';
+
+            const contentDiv = document.createElement('div');
+            contentDiv.className = 'message-content';
+            contentDiv.textContent = '错误: ' + content;
 
             messageDiv.appendChild(contentDiv);
 
@@ -441,7 +735,7 @@
 
                 const timeSpan = document.createElement('span');
                 timeSpan.className = 'message-time';
-                timeSpan.textContent = message.timestamp;
+                timeSpan.textContent = message.timestamp || '';
 
                 headerDiv.appendChild(nicknameSpan);
                 headerDiv.appendChild(timeSpan);
@@ -451,7 +745,8 @@
 
             const contentDiv = document.createElement('div');
             contentDiv.className = 'message-content';
-            contentDiv.textContent = message.content;
+            // 使用 innerHTML 显示被过滤的内容（已经过安全过滤）
+            contentDiv.innerHTML = message.content;
 
             messageDiv.appendChild(contentDiv);
 
@@ -467,11 +762,15 @@
          * @param {Array} users - 用户昵称数组
          */
         function updateUserList(users) {
+            if (!Array.isArray(users)) return;
+
             // 清空现有列表
             userList.innerHTML = '';
 
             // 添加每个用户
             users.forEach(function(nickname) {
+                if (!nickname) return;
+
                 const userItem = document.createElement('div');
                 userItem.className = 'user-item';
 
@@ -503,48 +802,85 @@
          */
         function sendMessage() {
             // 获取输入的消息内容
-            const content = messageInput.value.trim();
+            const content = messageInput.value;
 
-            // 检查消息是否为空
-            if (!content) {
+            // 验证消息内容
+            const validation = validateContent(content);
+            if (!validation.valid) {
+                addErrorMessage(validation.message);
                 return;
             }
 
             // 检查 WebSocket 连接状态
             if (!ws || ws.readyState !== WebSocket.OPEN) {
-                alert('未连接到服务器，请刷新页面重新连接');
+                addErrorMessage('未连接到服务器，请刷新页面重新连接');
                 return;
             }
 
             // 构建消息对象
             const message = {
-                content: content
+                content: validation.filteredContent
             };
 
-            // 发送消息给服务器
-            ws.send(JSON.stringify(message));
+            // 转换为 JSON 字符串
+            let jsonMessage;
+            try {
+                jsonMessage = JSON.stringify(message);
+            } catch (error) {
+                console.error('序列化消息失败:', error);
+                addErrorMessage('消息格式错误');
+                return;
+            }
 
-            // 清空输入框
-            messageInput.value = '';
+            // 检查消息大小
+            if (new Blob([jsonMessage]).size > CONFIG.MAX_MESSAGE_SIZE) {
+                addErrorMessage(`消息太大，最大允许 ${CONFIG.MAX_MESSAGE_SIZE} 字节`);
+                return;
+            }
 
-            // 输入框获得焦点
-            messageInput.focus();
+            try {
+                // 发送消息给服务器
+                ws.send(jsonMessage);
+                console.log('消息已发送:', validation.filteredContent.substring(0, 50));
+
+                // 清空输入框
+                messageInput.value = '';
+
+                // 更新字符计数
+                updateCharCount();
+            } catch (error) {
+                console.error('发送消息失败:', error);
+                addErrorMessage('发送消息失败: ' + error.message);
+            } finally {
+                // 输入框获得焦点
+                messageInput.focus();
+            }
         }
 
         /**
          * 滚动消息列表到底部
          */
         function scrollToBottom() {
-            messageList.scrollTop = messageList.scrollHeight;
+            try {
+                messageList.scrollTop = messageList.scrollHeight;
+            } catch (error) {
+                console.error('滚动到底部失败:', error);
+            }
         }
 
-        // 事件监听
+        // ==================== 事件监听 ====================
         document.addEventListener('DOMContentLoaded', function() {
             // 昵称输入框按 Enter 键进入聊天室
             nicknameInput.addEventListener('keypress', function(event) {
                 if (event.key === 'Enter') {
+                    event.preventDefault();
                     enterChat();
                 }
+            });
+
+            // 昵称输入框输入时清除错误提示
+            nicknameInput.addEventListener('input', function() {
+                hideError('login-error');
             });
 
             // 消息输入框按 Enter 键发送消息
@@ -554,6 +890,21 @@
                     sendMessage();
                 }
             });
+
+            // 消息输入框输入时更新字符计数
+            messageInput.addEventListener('input', function() {
+                updateCharCount();
+            });
+
+            // 页面卸载时关闭 WebSocket 连接
+            window.addEventListener('beforeunload', function() {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.close(1000, '用户关闭页面');
+                }
+            });
+
+            // 初始化字符计数
+            updateCharCount();
         });
     </script>
 </body>
